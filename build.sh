@@ -8,6 +8,15 @@ ARCH="$(uname -m)"   # arm64 (Apple Silicon) o x86_64 (Intel): compila para la M
 # Identificador del bundle. Cámbialo si publicas tu propio build:
 #   BUNDLE_ID=com.tunombre.displaytoggle ./build.sh
 BUNDLE_ID="${BUNDLE_ID:-local.displaytoggle}"
+# Versión visible (CFBundleShortVersionString), formato X.Y.Z:
+#   VERSION=1.0.1 ./build.sh
+VERSION="${VERSION:-1.0.1}"
+if [[ ! "$VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+$' ]]; then
+  echo "VERSION inválida: '$VERSION' (usa X.Y.Z, p. ej. 1.0.1)" >&2
+  exit 1
+fi
+# Número de build (CFBundleVersion): cantidad de commits, siempre creciente.
+BUILD_NUMBER="${BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -40,8 +49,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleExecutable</key>       <string>DisplayToggle</string>
     <key>CFBundlePackageType</key>      <string>APPL</string>
     <key>CFBundleIconFile</key>         <string>AppIcon</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>CFBundleVersion</key>          <string>1</string>
+    <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+    <key>CFBundleVersion</key>          <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>   <string>13.0</string>
     <key>LSUIElement</key>              <true/>
     <key>NSHighResolutionCapable</key>  <true/>
@@ -52,4 +61,4 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 codesign --force --sign - "$APP"
-echo "Listo: $APP"
+echo "Listo: $APP (v${VERSION}, build ${BUILD_NUMBER}, ${ARCH})"

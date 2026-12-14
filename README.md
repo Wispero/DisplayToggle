@@ -46,9 +46,10 @@ cd DisplayToggle
 open build/DisplayToggle.app
 ```
 
-`build.sh` compiles `App/DisplayToggleApp.swift`, writes the `Info.plist` (`LSUIElement = true`, so there is no Dock icon) and ad‑hoc signs the bundle. To use your own bundle identifier:
+`build.sh` compiles `App/DisplayToggleApp.swift`, writes the `Info.plist` (`LSUIElement = true`, so there is no Dock icon) and ad‑hoc signs the bundle. To set the app version (`X.Y.Z`) or use your own bundle identifier:
 
 ```bash
+VERSION=1.0.1 ./build.sh
 BUNDLE_ID=com.example.displaytoggle ./build.sh
 ```
 
