@@ -219,52 +219,94 @@ enum SidecarBridge {
 /// Respaldo si SidecarCore falla: UI scripting sobre "Duplicar pantalla" en Centro de control.
 /// Requiere que DisplayToggle tenga permiso de Accesibilidad y de Automatización (System Events).
 enum ControlCenterFallback {
+    /// - Búsqueda acotada (profundidad ≤ 8) en vez de `entire contents`, que recorre todo el
+    ///   árbol de accesibilidad de ControlCenter y puede tardar minutos con su menú abierto,
+    ///   congelando sus overlays y el ⌘Espacio de Spotlight.
+    /// - Desde que se abre el menú, cualquier error (incluido el timeout) lo cierra con Esc.
+    /// - Tras elegir el iPad, si el menú sigue abierto también se cierra.
     private static let script = #"""
     on run argv
         set deviceName to item 1 of argv
+        with timeout of 12 seconds
+            tell application "System Events"
+                tell process "ControlCenter"
+                    set mirrorItem to missing value
+                    repeat with mi in menu bar items of menu bar 1
+                        set d to ""
+                        try
+                            set d to (description of mi) as text
+                        end try
+                        if d contains "Mirror" or d contains "Duplica" then
+                            set mirrorItem to mi
+                            exit repeat
+                        end if
+                    end repeat
+                    if mirrorItem is missing value then error "No encontré «Duplicar pantalla» en la barra de menú. Actívalo en Configuración del Sistema › Centro de control › Duplicar pantalla › Mostrar siempre."
+                    click mirrorItem
+                end tell
+            end tell
+            try
+                delay 1
+                set target to my findElement(deviceName)
+                if target is missing value then error "«" & deviceName & "» no aparece en Duplicar pantalla."
+                tell application "System Events" to click target
+                delay 0.5
+                my closeMenuIfOpen()
+            on error msg
+                my closeMenuIfOpen()
+                error msg
+            end try
+        end timeout
+    end run
+
+    on closeMenuIfOpen()
+        try
+            tell application "System Events"
+                if (count of windows of process "ControlCenter") > 0 then key code 53
+            end tell
+        end try
+    end closeMenuIfOpen
+
+    on findElement(deviceName)
         tell application "System Events"
             tell process "ControlCenter"
-                set mirrorItem to missing value
-                repeat with mi in menu bar items of menu bar 1
-                    set d to ""
-                    try
-                        set d to (description of mi) as text
-                    end try
-                    if d contains "Mirror" or d contains "Duplica" then
-                        set mirrorItem to mi
-                        exit repeat
-                    end if
-                end repeat
-                if mirrorItem is missing value then error "No encontré «Duplicar pantalla» en la barra de menú. Actívalo en Configuración del Sistema › Centro de control › Duplicar pantalla › Mostrar siempre."
-                click mirrorItem
-                delay 1
-                set found to false
-                repeat with el in (entire contents of window 1)
-                    set t to ""
-                    try
-                        set t to (name of el) as text
-                    end try
-                    if t is "" or t is "missing value" then
-                        try
-                            set t to (description of el) as text
-                        end try
-                    end if
-                    if t contains deviceName then
-                        click el
-                        set found to true
-                        exit repeat
-                    end if
-                end repeat
-                if not found then
-                    key code 53
-                    error "«" & deviceName & "» no aparece en Duplicar pantalla."
-                end if
+                if (count of windows) is 0 then return missing value
+                set w to window 1
             end tell
         end tell
-    end run
+        return my searchIn(w, deviceName, 0)
+    end findElement
+
+    on searchIn(el, deviceName, depth)
+        if depth > 8 then return missing value
+        tell application "System Events"
+            set kids to {}
+            try
+                set kids to UI elements of el
+            end try
+            repeat with k in kids
+                set k to contents of k
+                set t to ""
+                try
+                    set t to (name of k) as text
+                end try
+                if t is "" or t is "missing value" then
+                    try
+                        set t to (description of k) as text
+                    end try
+                end if
+                if t contains deviceName then return k
+                set r to my searchIn(k, deviceName, depth + 1)
+                if r is not missing value then return r
+            end repeat
+        end tell
+        return missing value
+    end searchIn
     """#
 
     /// Corre `osascript` fuera del hilo principal; `completion` vuelve al principal.
+    /// Vigilado: si en 20 s no terminó se mata (antes quedaba vivo indefinidamente
+    /// después del timeout de la app, con el menú de Centro de control abierto).
     static func connect(deviceName: String, completion: @escaping (String?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let p = Process()
@@ -272,13 +314,21 @@ enum ControlCenterFallback {
             p.arguments = ["-e", script, deviceName]
             let err = Pipe()
             p.standardError = err
-            p.standardOutput = Pipe()
+            p.standardOutput = FileHandle.nullDevice   // Nada que leer: sin pipe que se llene.
             var message: String?
             do {
                 try p.run()
+                let watchdog = DispatchWorkItem { if p.isRunning { p.terminate() } }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: watchdog)
+                // Leer stderr hasta EOF ANTES de esperar: si el pipe se llena, osascript se
+                // bloquea escribiendo y waitUntilExit no vuelve nunca.
+                let errData = err.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
-                if p.terminationStatus != 0 {
-                    let raw = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                watchdog.cancel()
+                if p.terminationReason == .uncaughtSignal {
+                    message = "Centro de control no respondió a tiempo; se canceló la conexión."
+                } else if p.terminationStatus != 0 {
+                    let raw = String(data: errData, encoding: .utf8) ?? ""
                     message = raw.contains("-1743") || raw.contains("-25211") || raw.contains("assistive")
                         ? "Da permiso de Accesibilidad y Automatización a DisplayToggle en Configuración del Sistema › Privacidad y seguridad."
                         : raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -728,7 +778,8 @@ final class DisplayManager: ObservableObject {
 
     /// Motivo por el que el switch está bloqueado, o nil si se puede usar.
     func lockReason(_ d: DisplayInfo) -> LockReason? {
-        if pending.contains(d.id) { return .disconnecting }
+        if pending.contains(d.id) { return d.isVirtual ? .disconnecting : .loading }
+        if configInFlight && !d.isVirtual { return .loading }   // Una transacción a la vez.
         guard d.isEnabled else { return nil }   // Encender siempre está permitido.
         return turnOffBlockReason(d.id)
     }
@@ -758,38 +809,71 @@ final class DisplayManager: ObservableObject {
 
     func isLocked(_ d: DisplayInfo) -> Bool { lockReason(d) != nil }
 
-    /// Enciende, en una sola transacción, toda pantalla conocida que esté apagada.
-    /// ÚNICO punto del código que llama a CGSConfigureDisplayEnabled. Rechaza cualquier
-    /// display virtual (Sidecar/AirPlay), comprobado en vivo por vendor "aapl" y por nombre:
-    /// sobre ellos congela el framebuffer y deja la sesión huérfana en SidecarRelay.
-    /// El iPad solo se conecta/desconecta abriendo o cerrando su sesión de Sidecar.
-    private func configurePhysical(_ config: CGDisplayConfigRef, _ id: CGDirectDisplayID,
-                                   _ enabled: Bool) -> CGError {
-        if isVirtual(id) || DisplayKind.isVirtual(id, name: knownDisplays[id]?.name ?? "") {
-            return .illegalArgument
+    /// Cola serie para TODAS las transacciones de CoreGraphics: nunca corren en el hilo
+    /// principal (que tiene que seguir atendiendo los avisos de reconfiguración de
+    /// WindowServer) y nunca se solapan dos transacciones.
+    private let displayQueue = DispatchQueue(label: "local.displaytoggle.display-config",
+                                             qos: .userInitiated)
+    /// true mientras hay una transacción en vuelo: bloquea todos los switches físicos.
+    @Published private(set) var configInFlight = false
+    /// true desde que empieza la salida: las transacciones diferidas ya no se ejecutan.
+    private var isTerminating = false
+    /// Lo instala AppDelegate: cierra el popover y suelta el foco ANTES de tocar WindowServer.
+    var willReconfigureDisplays: (() -> Void)?
+
+    private func isPhysical(_ id: CGDirectDisplayID) -> Bool {
+        !isVirtual(id) && !DisplayKind.isVirtual(id, name: knownDisplays[id]?.name ?? "")
+    }
+
+    /// Una transacción completa de CoreGraphics: Begin → CGSConfigureDisplayEnabled → Complete,
+    /// o Cancel si algo falla. No existe ningún camino que deje la configuración abierta.
+    /// Siempre `.forSession`, igual que el apagado: deshacer con el mismo alcance y no escribir
+    /// un estado intermedio en las preferencias permanentes de WindowServer.
+    /// ÚNICO punto que llama a CGSConfigureDisplayEnabled; los IDs llegan ya filtrados a
+    /// pantallas físicas (sobre un display virtual de Sidecar congela el framebuffer).
+    /// `bestEffort`: aplica las que se puedan (restauración); si no, todo o nada.
+    nonisolated private static func applyTransaction(_ ids: [CGDirectDisplayID], enabled: Bool,
+                                                     bestEffort: Bool) -> CGError {
+        var config: CGDisplayConfigRef?
+        let begin = CGBeginDisplayConfiguration(&config)
+        guard begin == .success, let config else { return begin == .success ? .failure : begin }
+        var applied = 0
+        for id in ids {
+            if CGSConfigureDisplayEnabled(config, id, enabled) == .success {
+                applied += 1
+            } else if !bestEffort {
+                CGCancelDisplayConfiguration(config)
+                return .failure
+            }
         }
-        return CGSConfigureDisplayEnabled(config, id, enabled)
+        guard applied > 0 else {
+            CGCancelDisplayConfiguration(config)
+            return .failure
+        }
+        return CGCompleteDisplayConfiguration(config, .forSession)
     }
 
     /// Vuelve a encender, de forma síncrona y en una sola transacción, toda pantalla que la
     /// app haya apagado: las de UserDefaults (sobreviven a cierres forzados, incluida la
     /// integrada ID 1 si quedó registrada) + las de memoria. Luego limpia los registros.
     /// Se llama al salir (todos los caminos) y al arrancar (por si hubo un cierre forzado).
-    func restoreDisabledDisplays() {
+    func restoreDisabledDisplays(terminating: Bool = false) {
+        if terminating { isTerminating = true }   // Cancela cualquier transacción diferida.
         let active = Set(Self.list(CGGetActiveDisplayList))
         var ids = Set(DisabledDisplayStore.load().map(\.id))
         ids.formUnion(disabledByApp)
         ids.formUnion(knownDisplays.values.filter { !$0.isEnabled && !$0.isVirtual }.map(\.id))
         // Solo físicas apagadas: una virtual de Sidecar nunca pasa por CGSConfigureDisplayEnabled.
-        let off = ids.filter { !active.contains($0) && !isVirtual($0) }
+        let off = ids.filter { !active.contains($0) && isPhysical($0) }
 
         if !off.isEmpty {
-            var config: CGDisplayConfigRef?
-            if CGBeginDisplayConfiguration(&config) == .success, let config {
-                for id in off { _ = configurePhysical(config, id, true) }
-                if CGCompleteDisplayConfiguration(config, .permanently) != .success {
-                    NSLog("DisplayToggle: no se pudieron reactivar las pantallas %@", off.map(String.init).joined(separator: ", "))
-                }
+            // sync: al salir hay que terminar antes que el proceso, y la cola serie espera
+            // a que acabe cualquier transacción en vuelo en vez de pisarla.
+            let result = displayQueue.sync {
+                Self.applyTransaction(Array(off), enabled: true, bestEffort: true)
+            }
+            if result != .success {
+                NSLog("DisplayToggle: no se pudieron reactivar las pantallas %@", off.map(String.init).joined(separator: ", "))
             }
         }
         DisabledDisplayStore.clear()
@@ -818,18 +902,13 @@ final class DisplayManager: ObservableObject {
             }
             return
         }
-        var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
-            lastError = LText(es: "No se pudo iniciar la configuración.", en: "Couldn't start the display configuration.")
-            return
-        }
-        guard configurePhysical(config, id, enabled) == .success else {
-            CGCancelDisplayConfiguration(config)
+        guard !configInFlight, !isTerminating else { return }   // Una transacción a la vez.
+        guard isPhysical(id) else {
             lastError = LText(es: "Error al cambiar la pantalla \(id).", en: "Error changing display \(id).")
             return
         }
-        // Al apagar, el registro se guarda ANTES de completar: si la app muere justo después,
-        // el próximo arranque igual sabe que tiene que volver a encenderla.
+        // Al apagar, el registro se guarda ANTES de aplicar: si la app muere a mitad de la
+        // transacción, el próximo arranque igual sabe que tiene que volver a encenderla.
         if !enabled {
             let info = knownDisplays[id]
             DisabledDisplayStore.add(DisabledDisplayRecord(
@@ -837,9 +916,39 @@ final class DisplayManager: ObservableObject {
                 name: info?.name ?? "",
                 isBuiltin: info?.isBuiltin ?? (CGDisplayIsBuiltin(id) != 0)))
         }
-        // .forSession: el apagado se deshace al reiniciar el Mac (más seguro).
-        if CGCompleteDisplayConfiguration(config, .forSession) != .success {
-            lastError = LText(es: "Error al aplicar el cambio.", en: "Error applying the change.")
+        configInFlight = true
+        pending.insert(id)
+
+        // 1. Se cierra el popover y se suelta el foco: ninguna ventana de la app (ni la app
+        //    activa) puede quedar anclada a la barra de menú de la pantalla que va a desaparecer.
+        willReconfigureDisplays?()
+        // 2. Un instante después (fin del seguimiento del clic y de la animación de cierre),
+        //    la transacción corre fuera del hilo principal, que queda libre para atender a
+        //    WindowServer y didChangeScreenParameters mientras se reconfigura.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self else { return }
+            guard !self.isTerminating else {
+                // La salida ya restauró todo; esta transacción no debe ejecutarse.
+                self.finishSet(id, enabled: enabled, result: .cannotComplete)
+                return
+            }
+            self.displayQueue.async {
+                let result = Self.applyTransaction([id], enabled: enabled, bestEffort: false)
+                // DisplayManager vive lo que vive la app: retenerlo aquí es seguro.
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self.finishSet(id, enabled: enabled, result: result) }
+                }
+            }
+        }
+    }
+
+    private func finishSet(_ id: CGDirectDisplayID, enabled: Bool, result: CGError) {
+        configInFlight = false
+        pending.remove(id)
+        if result != .success {
+            if !isTerminating {
+                lastError = LText(es: "Error al cambiar la pantalla \(id).", en: "Error changing display \(id).")
+            }
             if !enabled { DisabledDisplayStore.remove(id) }   // No llegó a apagarse.
         } else if enabled {
             disabledByApp.remove(id)
@@ -1078,16 +1187,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Único camino de salida desde la UI ("Salir" del popover y del menú contextual):
     /// primero reactiva de forma síncrona toda pantalla apagada (UserDefaults + memoria,
-    /// `.permanently`), limpia los registros y solo entonces termina el proceso.
+    /// `.forSession`), limpia los registros y solo entonces termina el proceso.
     @objc func quitAppSafely() {
-        manager.restoreDisabledDisplays()
+        if popover.isShown { popover.performClose(nil) }
+        manager.restoreDisabledDisplays(terminating: true)
         NSApp.terminate(nil)
     }
 
     /// Red de seguridad para salidas que no pasan por quitAppSafely (⌘Q del sistema,
     /// cerrar sesión, apagar el Mac). Si ya se restauró, aquí no queda nada que hacer.
     func applicationWillTerminate(_ notification: Notification) {
-        manager.restoreDisabledDisplays()
+        manager.restoreDisabledDisplays(terminating: true)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1095,6 +1205,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // pantallas apagadas, UserDefaults aún las tiene: se encienden al arrancar.
         manager.restoreDisabledDisplays()
         manager.refresh()
+
+        // Antes de cada transacción de CoreGraphics: cerrar el popover y devolver el foco
+        // a la app anterior, para que WindowServer no tenga que reubicar una ventana clave
+        // de esta app (ni su activación) desde la pantalla que se apaga.
+        manager.willReconfigureDisplays = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.popover.isShown { self.popover.performClose(nil) }
+                NSApp.deactivate()
+            }
+        }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
